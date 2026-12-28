@@ -1,0 +1,243 @@
+# Prywatne repozytorium: .github/workflows/bridge.yml
+# Nie wpisuj tu żadnych kluczy. Każdy build otrzymuje nowy podpis testowy.
+name: Health Bridge
+on: [push, workflow_dispatch]
+permissions: {}
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+          cache-disabled: true
+      - name: Generate project
+        run: |
+          mkdir -p src/main/java/pl/hbridge/personal
+          cat > settings.gradle <<'END_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name='HealthBridge'
+          END_FILE
+          cat > gradle.properties <<'END_FILE'
+          android.useAndroidX=true
+          END_FILE
+          cat > build.gradle <<'END_FILE'
+          plugins {
+           id 'com.android.application' version '8.10.1'
+           id 'org.jetbrains.kotlin.android' version '2.1.20'
+          }
+          android {
+           namespace 'pl.hbridge.personal'
+           compileSdk 36
+           defaultConfig {
+            applicationId 'pl.hbridge.personal'
+            minSdk 34
+            targetSdk 35
+            versionCode 1
+            versionName '0.1'
+           }
+           buildTypes { release { signingConfig signingConfigs.debug } }
+           compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+           kotlinOptions { jvmTarget='17' }
+          }
+          dependencies {
+           implementation 'androidx.activity:activity-ktx:1.10.1'
+           implementation 'androidx.health.connect:connect-client:1.1.0'
+           implementation 'androidx.work:work-runtime-ktx:2.10.1'
+          }
+          END_FILE
+          cat > src/main/AndroidManifest.xml <<'END_FILE'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+          <uses-permission android:name="android.permission.INTERNET"/>
+          <uses-permission android:name="android.permission.health.READ_NUTRITION"/>
+          <uses-permission android:name="android.permission.health.READ_STEPS"/>
+          <uses-permission android:name="android.permission.health.READ_SLEEP"/>
+          <uses-permission android:name="android.permission.health.READ_WEIGHT"/>
+          <uses-permission android:name="android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND"/>
+          <application android:allowBackup="false" android:label="Health Bridge" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:usesCleartextTraffic="false">
+          <activity android:name=".Main" android:exported="true">
+          <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+          </activity>
+          <activity android:name=".Privacy" android:exported="true">
+          <intent-filter><action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE"/></intent-filter>
+          </activity>
+          <activity-alias android:name=".PermissionUsage" android:targetActivity=".Privacy" android:exported="true" android:permission="android.permission.START_VIEW_PERMISSION_USAGE">
+          <intent-filter><action android:name="android.intent.action.VIEW_PERMISSION_USAGE"/><category android:name="android.intent.category.HEALTH_PERMISSIONS"/></intent-filter>
+          </activity-alias>
+          </application></manifest>
+          END_FILE
+          cat > src/main/java/pl/hbridge/personal/Main.kt <<'END_FILE'
+          package pl.hbridge.personal
+          import android.app.Activity
+          import android.content.Context
+          import android.os.Bundle
+          import android.widget.*
+          import androidx.activity.ComponentActivity
+          import androidx.lifecycle.lifecycleScope
+          import androidx.health.connect.client.HealthConnectClient
+          import androidx.health.connect.client.PermissionController
+          import androidx.health.connect.client.permission.HealthPermission
+          import androidx.health.connect.client.records.*
+          import androidx.health.connect.client.request.AggregateRequest
+          import androidx.health.connect.client.time.TimeRangeFilter
+          import androidx.work.*
+          import kotlinx.coroutines.*
+          import kotlinx.coroutines.sync.*
+          import org.json.JSONObject
+          import java.net.*
+          import java.time.*
+          import java.util.concurrent.TimeUnit
+          
+          const val info="Odczyt dziennych sum z Health Connect. Podgląd pozostaje na telefonie. Po włączeniu wysyłki do Notion trafiają daty i wartości widocznych kategorii z ostatnich 7 dni. Klucz jest przechowywany w prywatnych preferencjach aplikacji. Odłącz, aby usunąć ustawienia. Wpisy w Notion pozostaną."
+          class Privacy:Activity(){
+           override fun onCreate(b:Bundle?){super.onCreate(b);setContentView(TextView(this).apply{text=info;setPadding(50,140,50,50)})}
+          }
+          val permissions=setOf(NutritionRecord::class,StepsRecord::class,SleepSessionRecord::class,WeightRecord::class).map{HealthPermission.getReadPermission(it)}.toSet()
+          const val bg="android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND"
+          val lock=Mutex()
+          fun Context.prefs()=getSharedPreferences("bridge",0)
+          suspend fun Context.days():List<Pair<String,Map<String,Number>>> {
+           val h=HealthConnectClient.getOrCreate(this)
+           val granted=h.permissionController.getGrantedPermissions()
+           val zone=ZoneId.systemDefault()
+           val today=LocalDate.now(zone)
+           return (0L..6L).map { offset ->
+            val d=today.minusDays(offset)
+            val range=TimeRangeFilter.between(d.atStartOfDay(zone).toInstant(),d.plusDays(1).atStartOfDay(zone).toInstant())
+            val metrics=buildSet<androidx.health.connect.client.aggregate.AggregateMetric<*>> {
+             if(HealthPermission.getReadPermission(NutritionRecord::class) in granted){
+              add(NutritionRecord.ENERGY_TOTAL);add(NutritionRecord.PROTEIN_TOTAL);add(NutritionRecord.TOTAL_FAT_TOTAL);add(NutritionRecord.TOTAL_CARBOHYDRATE_TOTAL)
+             }
+             if(HealthPermission.getReadPermission(StepsRecord::class) in granted)add(StepsRecord.COUNT_TOTAL)
+             if(HealthPermission.getReadPermission(SleepSessionRecord::class) in granted)add(SleepSessionRecord.SLEEP_DURATION_TOTAL)
+             if(HealthPermission.getReadPermission(WeightRecord::class) in granted)add(WeightRecord.WEIGHT_AVG)
+            }
+            check(metrics.isNotEmpty()){"Najpierw przyznaj dostęp do danych."}
+            val a=h.aggregate(AggregateRequest(metrics,range))
+            val m=linkedMapOf<String,Number>()
+            fun put(k:String,v:Number?){if(v!=null)m[k]=Math.round(v.toDouble()*10)/10.0}
+            put("kcal",a[NutritionRecord.ENERGY_TOTAL]?.inKilocalories)
+            put("B",a[NutritionRecord.PROTEIN_TOTAL]?.inGrams)
+            put("T",a[NutritionRecord.TOTAL_FAT_TOTAL]?.inGrams)
+            put("W",a[NutritionRecord.TOTAL_CARBOHYDRATE_TOTAL]?.inGrams)
+            put("Kroki",a[StepsRecord.COUNT_TOTAL])
+            put("Sen",a[SleepSessionRecord.SLEEP_DURATION_TOTAL]?.toMinutes())
+            put("kg",a[WeightRecord.WEIGHT_AVG]?.inKilograms)
+            d.toString() to m
+           }
+          }
+          fun obj(vararg pairs:Pair<String,Any>)=JSONObject(mapOf(*pairs))
+          suspend fun Context.send()=withContext(Dispatchers.IO){
+           lock.withLock{
+           val p=prefs()
+           val key=p.getString("key","").orEmpty()
+           val db=p.getString("db","").orEmpty()
+           check(key.isNotBlank() && db.matches(Regex("[a-fA-F0-9]{32}"))){"Sprawdź klucz i ID bazy."}
+           suspend fun api(path:String,method:String="GET",body:JSONObject?=null):JSONObject{
+            delay(380)
+            check(key==p.getString("key","")){"Odłączono"}
+            val c=URL("https://api.notion.com/v1/"+path).openConnection() as HttpURLConnection
+            try{
+             c.instanceFollowRedirects=false;c.connectTimeout=15000;c.readTimeout=20000;c.requestMethod=method
+             c.setRequestProperty("Authorization","Bearer "+key)
+             c.setRequestProperty("Notion-Version","2025-09-03")
+             c.setRequestProperty("Content-Type","application/json")
+             if(body!=null){c.doOutput=true;c.outputStream.use{it.write(body.toString().toByteArray())}}
+             check(c.responseCode in 200..299){"Notion HTTP "+c.responseCode}
+             return JSONObject(c.inputStream.bufferedReader().use{it.readText()})
+            }finally{c.disconnect()}
+           }
+           val rows=days().filter{it.second.isNotEmpty()}
+           check(rows.isNotEmpty()){"Brak danych"}
+           val sources=api("databases/"+db).getJSONArray("data_sources")
+           check(sources.length()==1){"Użyj bazy z jednym źródłem"}
+           val id=sources.getJSONObject(0).getString("id")
+           for((date,values) in rows){
+            val hits=api("data_sources/"+id+"/query","POST",obj("filter" to obj("property" to "Dzien","title" to obj("equals" to date)))).getJSONArray("results")
+            check(hits.length()<2){"Duplikat daty "+date}
+            val props=JSONObject()
+            values.forEach{(k,v)->props.put(k,obj("number" to v))}
+            if(hits.length()==0){
+             props.put("Dzien",org.json.JSONObject().put("title",org.json.JSONArray().put(obj("text" to obj("content" to date)))))
+             api("pages","POST",obj("parent" to obj("type" to "data_source_id","data_source_id" to id),"properties" to props))
+            }else api("pages/"+hits.getJSONObject(0).getString("id"),"PATCH",obj("properties" to props))
+           }
+           "Zapisano dni: "+rows.size
+           }
+          }
+          class Sync(c:Context,a:WorkerParameters):CoroutineWorker(c,a){
+           override suspend fun doWork():Result{
+            val p=applicationContext.prefs()
+            if(!p.getBoolean("auto",false))return Result.success()
+            return try{applicationContext.send();p.edit().putString("last","OK "+LocalDateTime.now()).apply();Result.success()}
+            catch(e:Exception){p.edit().putString("last","Błąd "+LocalDateTime.now()+" "+e.javaClass.simpleName).apply();Result.failure()}
+           }
+          }
+          class Main:ComponentActivity(){
+           override fun onCreate(b:Bundle?){
+            super.onCreate(b)
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            val box=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(48,140,48,140)}
+            setContentView(ScrollView(this).apply{addView(box)})
+            fun label(s:String,size:Float=16f)=TextView(this).apply{text=s;textSize=size;setPadding(0,20,0,20);box.addView(this)}
+            label("Health Bridge",30f)
+            label(info)
+            val out=label("B/T/W w gramach • sen w minutach")
+            val ask=registerForActivityResult(PermissionController.createRequestPermissionResultContract()){out.text="Sprawdź podgląd lub status dostępu."}
+            fun button(s:String,action:suspend ()->String){
+             box.addView(Button(this).apply{text=s;isAllCaps=false;setOnClickListener{
+              lifecycleScope.launch{
+               isEnabled=false
+               out.text="Pracuję…"
+               try{out.text=action()}catch(e:Exception){out.text=if(e is IllegalStateException)e.message else e.javaClass.simpleName}
+               finally{isEnabled=true}
+              }
+             }})
+            }
+            button("1. Wybierz dostęp"){ask.launch(permissions);"Wybierz kategorie"}
+            button("2. Podgląd lokalny"){
+             days().joinToString("\n\n"){(d,m)->d+"\n"+if(m.isEmpty())"Brak danych" else m.entries.joinToString(" • ")}
+            }
+            val p=prefs()
+            val wm=WorkManager.getInstance(this)
+            label("Notion • opcjonalnie",22f)
+            label("Osobna baza z tytułem Dzien i kolumnami liczbowymi kcal, B, T, W, Kroki, Sen, kg. Wysyłka aktualizuje istniejące dni.")
+            val db=EditText(this).apply{hint="ID bazy";setText(p.getString("db",""));box.addView(this)}
+            val token=EditText(this).apply{hint="Klucz integracji";inputType=129;isSaveEnabled=false;importantForAutofill=2;box.addView(this)}
+            button("Zapisz i wyślij 7 dni"){
+             val id=db.text.toString().trim().replace("-","")
+             val key=token.text.toString().trim().ifBlank{p.getString("key","").orEmpty()}
+             check(id.matches(Regex("[a-fA-F0-9]{32}"))&&key.isNotBlank()){"Uzupełnij ID i klucz"}
+             p.edit().putString("key",key).putString("db",id).apply()
+             token.text.clear()
+             this@Main.send()
+            }
+            button("Zezwól na odczyt w tle"){ask.launch(setOf(bg));"Wymaga obsługi przez telefon"}
+            button("Włącz wysyłkę co ok. 3 h"){
+             check(p.contains("key")){"Najpierw wyślij ręcznie"}
+             check(bg in HealthConnectClient.getOrCreate(this).permissionController.getGrantedPermissions()){"Brak zgody na odczyt w tle"}
+             p.edit().putBoolean("auto",true).apply()
+             val work=PeriodicWorkRequestBuilder<Sync>(3,TimeUnit.HOURS).setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()).build()
+             wm.enqueueUniquePeriodicWork("sync",ExistingPeriodicWorkPolicy.UPDATE,work)
+             "Włączono"
+            }
+            button("Stan wysyłki w tle"){"Aktywna: "+p.getBoolean("auto",false)+" • "+p.getString("last","Brak prób")}
+            button("Odłącz i usuń ustawienia"){
+             wm.cancelUniqueWork("sync");p.edit().clear().apply();db.text.clear();token.text.clear();"Odłączono"
+            }
+           }
+          }
+          END_FILE
+      - run: gradle --no-daemon assembleRelease
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HealthBridge
+          path: build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
