@@ -1,6 +1,6 @@
 # Prywatne repozytorium: .github/workflows/bridge.yml
 # Nie wpisuj tu żadnych kluczy. Każdy build otrzymuje nowy podpis testowy.
-name: Health Bridge
+name: Health Bridge 2
 on: [push, workflow_dispatch]
 permissions: {}
 jobs:
@@ -17,7 +17,7 @@ jobs:
           cache-disabled: true
       - name: Generate project
         run: |
-          mkdir -p src/main/java/pl/hbridge/personal
+          mkdir -p src/main/java/pl/hbridge/personal/v2
           cat > settings.gradle <<'END_FILE'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
@@ -32,14 +32,14 @@ jobs:
            id 'org.jetbrains.kotlin.android' version '2.1.20'
           }
           android {
-           namespace 'pl.hbridge.personal'
+           namespace 'pl.hbridge.personal.v2'
            compileSdk 36
            defaultConfig {
-            applicationId 'pl.hbridge.personal'
+            applicationId 'pl.hbridge.personal.v2'
             minSdk 34
             targetSdk 35
-            versionCode 1
-            versionName '0.1'
+            versionCode 2
+            versionName '0.2'
            }
            buildTypes { release { signingConfig signingConfigs.debug } }
            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
@@ -59,7 +59,7 @@ jobs:
           <uses-permission android:name="android.permission.health.READ_SLEEP"/>
           <uses-permission android:name="android.permission.health.READ_WEIGHT"/>
           <uses-permission android:name="android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND"/>
-          <application android:allowBackup="false" android:label="Health Bridge" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:usesCleartextTraffic="false">
+          <application android:allowBackup="false" android:label="Health Bridge 2" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:usesCleartextTraffic="false">
           <activity android:name=".Main" android:exported="true">
           <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
           </activity>
@@ -71,8 +71,8 @@ jobs:
           </activity-alias>
           </application></manifest>
           END_FILE
-          cat > src/main/java/pl/hbridge/personal/Main.kt <<'END_FILE'
-          package pl.hbridge.personal
+          cat > src/main/java/pl/hbridge/personal/v2/Main.kt <<'END_FILE'
+          package pl.hbridge.personal.v2
           import android.app.Activity
           import android.content.Context
           import android.os.Bundle
@@ -92,14 +92,39 @@ jobs:
           import java.net.*
           import java.time.*
           import java.util.concurrent.TimeUnit
-          
-          const val info="Odczyt dziennych sum z Health Connect. Podgląd pozostaje na telefonie. Po włączeniu wysyłki do Notion trafiają daty i wartości widocznych kategorii z ostatnich 7 dni. Klucz jest przechowywany w prywatnych preferencjach aplikacji. Odłącz, aby usunąć ustawienia. Wpisy w Notion pozostaną."
+
+          const val info="Odczyt dziennych sum z Health Connect. Podgląd pozostaje na telefonie. Po włączeniu wysyłki do Notion trafiają daty i wartości widocznych kategorii z ostatnich 7 dni. Token jest szyfrowany na telefonie przez Android Keystore. Odłącz, aby usunąć ustawienia. Wpisy w Notion pozostaną."
           class Privacy:Activity(){
            override fun onCreate(b:Bundle?){super.onCreate(b);setContentView(TextView(this).apply{text=info;setPadding(50,140,50,50)})}
           }
           val permissions=setOf(NutritionRecord::class,StepsRecord::class,SleepSessionRecord::class,WeightRecord::class).map{HealthPermission.getReadPermission(it)}.toSet()
           const val bg="android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND"
           val lock=Mutex()
+          private const val aliasName="bridge.notion.v2"
+          private fun vault()=java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+          private fun secret(create:Boolean):javax.crypto.SecretKey {
+           val existing=vault().getKey(aliasName,null) as? javax.crypto.SecretKey
+           if(existing!=null)return existing
+           check(create){"Brak klucza urządzenia. Zmień dane połączenia."}
+           val gen=javax.crypto.KeyGenerator.getInstance("AES","AndroidKeyStore")
+           gen.init(android.security.keystore.KeyGenParameterSpec.Builder(aliasName,
+            android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes("GCM").setEncryptionPaddings("NoPadding").setKeySize(256).build())
+           return gen.generateKey()
+          }
+          private fun seal(value:String):String{
+           val cipher=javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+           cipher.init(javax.crypto.Cipher.ENCRYPT_MODE,secret(true))
+           return listOf(cipher.iv,cipher.doFinal(value.toByteArray())).joinToString("."){android.util.Base64.encodeToString(it,android.util.Base64.NO_WRAP)}
+          }
+          private fun unseal(blob:String):String{
+           try{
+            val parts=blob.split('.').map{android.util.Base64.decode(it,android.util.Base64.NO_WRAP)}
+            val cipher=javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(javax.crypto.Cipher.DECRYPT_MODE,secret(false),javax.crypto.spec.GCMParameterSpec(128,parts[0]))
+            return String(cipher.doFinal(parts[1]),Charsets.UTF_8)
+           }catch(e:Exception){error("Nie można odczytać klucza. Wybierz Zmień dane i zapisz token ponownie.")}
+          }
           fun Context.prefs()=getSharedPreferences("bridge",0)
           suspend fun Context.days():List<Pair<String,Map<String,Number>>> {
            val h=HealthConnectClient.getOrCreate(this)
@@ -132,15 +157,16 @@ jobs:
            }
           }
           fun obj(vararg pairs:Pair<String,Any>)=JSONObject(mapOf(*pairs))
-          suspend fun Context.send()=withContext(Dispatchers.IO){
+          suspend fun Context.send(candidate:String="",target:String="")=withContext(Dispatchers.IO){
            lock.withLock{
            val p=prefs()
-           val key=p.getString("key","").orEmpty()
-           val db=p.getString("db","").orEmpty()
+           val old=p.getString("sealed",null)
+           val key=candidate.ifBlank{unseal(checkNotNull(old){"Najpierw skonfiguruj Notion."})}
+           val db=target.ifBlank{p.getString("db","").orEmpty()}
            check(key.isNotBlank() && db.matches(Regex("[a-fA-F0-9]{32}"))){"Sprawdź klucz i ID bazy."}
            suspend fun api(path:String,method:String="GET",body:JSONObject?=null):JSONObject{
             delay(380)
-            check(key==p.getString("key","")){"Odłączono"}
+            check(old==p.getString("sealed",null)||candidate.isNotBlank()){"Odłączono"}
             val c=URL("https://api.notion.com/v1/"+path).openConnection() as HttpURLConnection
             try{
              c.instanceFollowRedirects=false;c.connectTimeout=15000;c.readTimeout=20000;c.requestMethod=method
@@ -148,7 +174,11 @@ jobs:
              c.setRequestProperty("Notion-Version","2025-09-03")
              c.setRequestProperty("Content-Type","application/json")
              if(body!=null){c.doOutput=true;c.outputStream.use{it.write(body.toString().toByteArray())}}
-             check(c.responseCode in 200..299){"Notion HTTP "+c.responseCode}
+             when(c.responseCode){
+              401->error("Notion odrzuciło token (401). Sprawdź klucz.")
+              403,404->error("Sprawdź ID bazy i dostęp integracji (403/404).")
+              !in 200..299->error("Notion HTTP "+c.responseCode+" • spróbuj ponownie")
+             }
              return JSONObject(c.inputStream.bufferedReader().use{it.readText()})
             }finally{c.disconnect()}
            }
@@ -157,6 +187,11 @@ jobs:
            val sources=api("databases/"+db).getJSONArray("data_sources")
            check(sources.length()==1){"Użyj bazy z jednym źródłem"}
            val id=sources.getJSONObject(0).getString("id")
+           if(candidate.isNotBlank()){
+            val encrypted=seal(key)
+            check(unseal(encrypted)==key){"Nie udało się potwierdzić szyfrowania."}
+            check(p.edit().putString("sealed",encrypted).putString("db",db).remove("last").commit()){"Błąd zapisu ustawień"}
+           }
            for((date,values) in rows){
             val hits=api("data_sources/"+id+"/query","POST",obj("filter" to obj("property" to "Dzien","title" to obj("equals" to date)))).getJSONArray("results")
             check(hits.length()<2){"Duplikat daty "+date}
@@ -185,7 +220,7 @@ jobs:
             val box=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(48,140,48,140)}
             setContentView(ScrollView(this).apply{addView(box)})
             fun label(s:String,size:Float=16f)=TextView(this).apply{text=s;textSize=size;setPadding(0,20,0,20);box.addView(this)}
-            label("Health Bridge",30f)
+            label("Health Bridge 2",30f)
             label(info)
             val out=label("B/T/W w gramach • sen w minutach")
             val ask=registerForActivityResult(PermissionController.createRequestPermissionResultContract()){out.text="Sprawdź podgląd lub status dostępu."}
@@ -194,7 +229,7 @@ jobs:
               lifecycleScope.launch{
                isEnabled=false
                out.text="Pracuję…"
-               try{out.text=action()}catch(e:Exception){out.text=if(e is IllegalStateException)e.message else e.javaClass.simpleName}
+               try{out.text=action()}catch(e:Exception){out.text=when(e){is IllegalStateException->e.message;is java.io.IOException->"Problem z siecią. Klucz nie został usunięty.";else->e.javaClass.simpleName}}
                finally{isEnabled=true}
               }
              }})
@@ -205,21 +240,49 @@ jobs:
             }
             val p=prefs()
             val wm=WorkManager.getInstance(this)
-            label("Notion • opcjonalnie",22f)
-            label("Osobna baza z tytułem Dzien i kolumnami liczbowymi kcal, B, T, W, Kroki, Sen, kg. Wysyłka aktualizuje istniejące dni.")
+            val status=label("",19f)
             val db=EditText(this).apply{hint="ID bazy";setText(p.getString("db",""));box.addView(this)}
-            val token=EditText(this).apply{hint="Klucz integracji";inputType=129;isSaveEnabled=false;importantForAutofill=2;box.addView(this)}
-            button("Zapisz i wyślij 7 dni"){
-             val id=db.text.toString().trim().replace("-","")
-             val key=token.text.toString().trim().ifBlank{p.getString("key","").orEmpty()}
-             check(id.matches(Regex("[a-fA-F0-9]{32}"))&&key.isNotBlank()){"Uzupełnij ID i klucz"}
-             p.edit().putString("key",key).putString("db",id).apply()
+            val token=EditText(this).apply{hint="Klucz integracji Notion";inputType=129;isSaveEnabled=false;importantForAutofill=2;box.addView(this)}
+            val edit=Button(this).apply{isAllCaps=false;box.addView(this)}
+            var editing=!p.contains("sealed")
+            fun display(){
+             val saved=p.contains("sealed")
+             val show=editing||!saved
+             status.text=if(saved)"Klucz zapisany na tym telefonie ✓\nBaza …"+p.getString("db","").orEmpty().takeLast(6) else "Notion • skonfiguruj raz"
+             db.visibility=if(show)0 else 8
+             token.visibility=db.visibility
+             edit.visibility=if(saved)0 else 8
+             edit.text=if(show)"Anuluj zmianę" else "Zmień dane połączenia"
+             token.hint=if(saved)"Nowy klucz (puste = zachowaj obecny)" else "Klucz integracji Notion"
+            }
+            edit.setOnClickListener{
+             editing=!editing
              token.text.clear()
-             this@Main.send()
+             db.setText(p.getString("db",""))
+             display()
+            }
+            display()
+            button("Synchronizuj 7 dni"){
+             val id=if(editing)db.text.toString().trim().replace("-","") else p.getString("db","").orEmpty()
+             val entered=if(editing)token.text.toString().trim() else ""
+             check(id.matches(Regex("[a-fA-F0-9]{32}"))){"Sprawdź ID bazy."}
+             check(entered.isNotEmpty()||p.contains("sealed")){"Wpisz klucz przy pierwszym połączeniu."}
+             val changing=id!=p.getString("db","")
+             val candidate=if(entered.isBlank()&&changing)withContext(Dispatchers.IO){unseal(p.getString("sealed","").orEmpty())} else entered
+             val previous=p.getString("sealed",null)
+             try{
+              val result=this@Main.send(candidate,id)
+              editing=false
+              result
+             }finally{
+              if(previous!=p.getString("sealed",null))editing=false
+              token.text.clear()
+              display()
+             }
             }
             button("Zezwól na odczyt w tle"){ask.launch(setOf(bg));"Wymaga obsługi przez telefon"}
             button("Włącz wysyłkę co ok. 3 h"){
-             check(p.contains("key")){"Najpierw wyślij ręcznie"}
+             check(p.contains("sealed")){"Najpierw wyślij ręcznie"}
              check(bg in HealthConnectClient.getOrCreate(this).permissionController.getGrantedPermissions()){"Brak zgody na odczyt w tle"}
              p.edit().putBoolean("auto",true).apply()
              val work=PeriodicWorkRequestBuilder<Sync>(3,TimeUnit.HOURS).setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()).build()
@@ -228,7 +291,12 @@ jobs:
             }
             button("Stan wysyłki w tle"){"Aktywna: "+p.getBoolean("auto",false)+" • "+p.getString("last","Brak prób")}
             button("Odłącz i usuń ustawienia"){
-             wm.cancelUniqueWork("sync");p.edit().clear().apply();db.text.clear();token.text.clear();"Odłączono"
+             wm.cancelUniqueWork("sync")
+             withContext(Dispatchers.IO){lock.withLock{
+              check(p.edit().clear().commit()){"Błąd usuwania danych"}
+              vault().deleteEntry(aliasName)
+             }}
+             editing=true;db.text.clear();token.text.clear();display();"Odłączono"
             }
            }
           }
@@ -236,8 +304,7 @@ jobs:
       - run: gradle --no-daemon assembleRelease
       - uses: actions/upload-artifact@v4
         with:
-          name: HealthBridge
+          name: HealthBridge2
           path: build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 7
-
