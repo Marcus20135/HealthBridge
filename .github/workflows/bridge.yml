@@ -1,7 +1,10 @@
 # Prywatne repozytorium: .github/workflows/bridge.yml
-# Nie wpisuj tu żadnych kluczy. Każdy build otrzymuje nowy podpis testowy.
-name: Health Bridge 2
-on: [push, workflow_dispatch]
+# Nie wpisuj tu żadnych kluczy. Opcjonalny sekret HB_SIGNING_P12 umożliwia stały podpis.
+name: Health Bridge 3
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
 permissions: {}
 jobs:
   apk:
@@ -17,7 +20,7 @@ jobs:
           cache-disabled: true
       - name: Generate project
         run: |
-          mkdir -p src/main/java/pl/hbridge/personal/v2
+          mkdir -p src/main/java/pl/hbridge/personal/v3
           cat > settings.gradle <<'END_FILE'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
@@ -32,16 +35,28 @@ jobs:
            id 'org.jetbrains.kotlin.android' version '2.1.20'
           }
           android {
-           namespace 'pl.hbridge.personal.v2'
+           namespace 'pl.hbridge.personal.v3'
            compileSdk 36
            defaultConfig {
-            applicationId 'pl.hbridge.personal.v2'
+            applicationId 'pl.hbridge.personal.v3'
             minSdk 34
             targetSdk 35
-            versionCode 2
-            versionName '0.2'
+            versionCode (3000 + (System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger())
+            versionName '3.0'
            }
-           buildTypes { release { signingConfig signingConfigs.debug } }
+           def stable = file('signing.p12').exists()
+           signingConfigs {
+            if (stable) {
+             bridgeKey {
+              storeFile file('signing.p12')
+              storeType 'PKCS12'
+              storePassword System.getenv('HB_PASS')
+              keyAlias System.getenv('HB_ALIAS')
+              keyPassword System.getenv('HB_PASS')
+             }
+            }
+           }
+           buildTypes { release { signingConfig = stable ? signingConfigs.bridgeKey : signingConfigs.debug } }
            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
            kotlinOptions { jvmTarget='17' }
           }
@@ -58,8 +73,12 @@ jobs:
           <uses-permission android:name="android.permission.health.READ_STEPS"/>
           <uses-permission android:name="android.permission.health.READ_SLEEP"/>
           <uses-permission android:name="android.permission.health.READ_WEIGHT"/>
+          <uses-permission android:name="android.permission.health.READ_BODY_FAT"/>
+          <uses-permission android:name="android.permission.health.READ_BODY_WATER_MASS"/>
+          <uses-permission android:name="android.permission.health.READ_LEAN_BODY_MASS"/>
+          <uses-permission android:name="android.permission.health.READ_HEART_RATE"/>
           <uses-permission android:name="android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND"/>
-          <application android:allowBackup="false" android:label="Health Bridge 2" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:usesCleartextTraffic="false">
+          <application android:allowBackup="false" android:label="Health Bridge 3" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:usesCleartextTraffic="false">
           <activity android:name=".Main" android:exported="true">
           <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
           </activity>
@@ -71,8 +90,8 @@ jobs:
           </activity-alias>
           </application></manifest>
           END_FILE
-          cat > src/main/java/pl/hbridge/personal/v2/Main.kt <<'END_FILE'
-          package pl.hbridge.personal.v2
+          cat > src/main/java/pl/hbridge/personal/v3/Main.kt <<'END_FILE'
+          package pl.hbridge.personal.v3
           import android.app.Activity
           import android.content.Context
           import android.os.Bundle
@@ -84,6 +103,9 @@ jobs:
           import androidx.health.connect.client.permission.HealthPermission
           import androidx.health.connect.client.records.*
           import androidx.health.connect.client.request.AggregateRequest
+          import androidx.health.connect.client.request.ReadRecordsRequest
+          import androidx.health.connect.client.records.metadata.DataOrigin
+          import kotlin.reflect.KClass
           import androidx.health.connect.client.time.TimeRangeFilter
           import androidx.work.*
           import kotlinx.coroutines.*
@@ -92,15 +114,15 @@ jobs:
           import java.net.*
           import java.time.*
           import java.util.concurrent.TimeUnit
-
-          const val info="Odczyt dziennych sum z Health Connect. Podgląd pozostaje na telefonie. Po włączeniu wysyłki do Notion trafiają daty i wartości widocznych kategorii z ostatnich 7 dni. Token jest szyfrowany na telefonie przez Android Keystore. Odłącz, aby usunąć ustawienia. Wpisy w Notion pozostaną."
+          
+          const val info="Health Connect • pierwsze ważenie dnia z wybranego źródła i tętno w pobliżu pomiaru. Podgląd pozostaje na telefonie. Po włączeniu wysyłki do Notion trafiają daty i wartości widocznych kategorii z ostatnich 7 dni. Token jest szyfrowany na telefonie przez Android Keystore. Odłącz, aby usunąć ustawienia. Wpisy w Notion pozostaną."
           class Privacy:Activity(){
            override fun onCreate(b:Bundle?){super.onCreate(b);setContentView(TextView(this).apply{text=info;setPadding(50,140,50,50)})}
           }
-          val permissions=setOf(NutritionRecord::class,StepsRecord::class,SleepSessionRecord::class,WeightRecord::class).map{HealthPermission.getReadPermission(it)}.toSet()
+          val permissions=setOf(NutritionRecord::class,StepsRecord::class,SleepSessionRecord::class,WeightRecord::class,BodyFatRecord::class,BodyWaterMassRecord::class,LeanBodyMassRecord::class,HeartRateRecord::class).map{HealthPermission.getReadPermission(it)}.toSet()
           const val bg="android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND"
           val lock=Mutex()
-          private const val aliasName="bridge.notion.v2"
+          private const val aliasName="bridge.notion.v3"
           private fun vault()=java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
           private fun secret(create:Boolean):javax.crypto.SecretKey {
            val existing=vault().getKey(aliasName,null) as? javax.crypto.SecretKey
@@ -126,34 +148,66 @@ jobs:
            }catch(e:Exception){error("Nie można odczytać klucza. Wybierz Zmień dane i zapisz token ponownie.")}
           }
           fun Context.prefs()=getSharedPreferences("bridge",0)
-          suspend fun Context.days():List<Pair<String,Map<String,Number>>> {
+          private const val WATCH="tech.mmarca.openwatch"
+          private fun origins(pkg:String):Set<DataOrigin> = if(pkg.isBlank())emptySet() else setOf(DataOrigin(packageName=pkg))
+          private suspend fun <T:androidx.health.connect.client.records.Record> HealthConnectClient.readDay(
+           kind:KClass<T>, range:TimeRangeFilter, pkg:String, allowed:Set<String>
+          ):List<T>{
+           if(HealthPermission.getReadPermission(kind) !in allowed)return emptyList()
+           val records=mutableListOf<T>()
+           var next:String?=null
+           do{
+            val response=readRecords(ReadRecordsRequest(recordType=kind,timeRangeFilter=range,dataOriginFilter=origins(pkg),pageToken=next))
+            records.addAll(response.records)
+            next=response.pageToken
+           }while(next!=null)
+           return records
+          }
+          data class Day(val date:String,val values:Map<String,Number>,val clock:String?)
+          suspend fun Context.days():List<Day>{
            val h=HealthConnectClient.getOrCreate(this)
            val granted=h.permissionController.getGrantedPermissions()
+           check(granted.any{it in permissions}){"Wybierz dostęp do Health Connect"}
            val zone=ZoneId.systemDefault()
            val today=LocalDate.now(zone)
+           val p=prefs()
+           val scale=p.getString("scale",WATCH)?:WATCH
+           val meals=p.getString("food","").orEmpty()
+           val steps=p.getString("steps","").orEmpty()
+           val sleep=p.getString("sleep","").orEmpty()
            return (0L..6L).map { offset ->
             val d=today.minusDays(offset)
             val range=TimeRangeFilter.between(d.atStartOfDay(zone).toInstant(),d.plusDays(1).atStartOfDay(zone).toInstant())
-            val metrics=buildSet<androidx.health.connect.client.aggregate.AggregateMetric<*>> {
-             if(HealthPermission.getReadPermission(NutritionRecord::class) in granted){
-              add(NutritionRecord.ENERGY_TOTAL);add(NutritionRecord.PROTEIN_TOTAL);add(NutritionRecord.TOTAL_FAT_TOTAL);add(NutritionRecord.TOTAL_CARBOHYDRATE_TOTAL)
-             }
-             if(HealthPermission.getReadPermission(StepsRecord::class) in granted)add(StepsRecord.COUNT_TOTAL)
-             if(HealthPermission.getReadPermission(SleepSessionRecord::class) in granted)add(SleepSessionRecord.SLEEP_DURATION_TOTAL)
-             if(HealthPermission.getReadPermission(WeightRecord::class) in granted)add(WeightRecord.WEIGHT_AVG)
-            }
-            check(metrics.isNotEmpty()){"Najpierw przyznaj dostęp do danych."}
-            val a=h.aggregate(AggregateRequest(metrics,range))
             val m=linkedMapOf<String,Number>()
             fun put(k:String,v:Number?){if(v!=null)m[k]=Math.round(v.toDouble()*10)/10.0}
-            put("kcal",a[NutritionRecord.ENERGY_TOTAL]?.inKilocalories)
-            put("B",a[NutritionRecord.PROTEIN_TOTAL]?.inGrams)
-            put("T",a[NutritionRecord.TOTAL_FAT_TOTAL]?.inGrams)
-            put("W",a[NutritionRecord.TOTAL_CARBOHYDRATE_TOTAL]?.inGrams)
-            put("Kroki",a[StepsRecord.COUNT_TOTAL])
-            put("Sen",a[SleepSessionRecord.SLEEP_DURATION_TOTAL]?.toMinutes())
-            put("kg",a[WeightRecord.WEIGHT_AVG]?.inKilograms)
-            d.toString() to m
+            if(HealthPermission.getReadPermission(NutritionRecord::class) in granted){
+             val a=h.aggregate(AggregateRequest(setOf(NutritionRecord.ENERGY_TOTAL,NutritionRecord.PROTEIN_TOTAL,NutritionRecord.TOTAL_FAT_TOTAL,NutritionRecord.TOTAL_CARBOHYDRATE_TOTAL),range,origins(meals)))
+             put("kcal",a[NutritionRecord.ENERGY_TOTAL]?.inKilocalories)
+             put("B",a[NutritionRecord.PROTEIN_TOTAL]?.inGrams)
+             put("T",a[NutritionRecord.TOTAL_FAT_TOTAL]?.inGrams)
+             put("W",a[NutritionRecord.TOTAL_CARBOHYDRATE_TOTAL]?.inGrams)
+            }
+            if(HealthPermission.getReadPermission(StepsRecord::class) in granted){
+             put("Kroki",h.aggregate(AggregateRequest(setOf(StepsRecord.COUNT_TOTAL),range,origins(steps)))[StepsRecord.COUNT_TOTAL])
+            }
+            if(HealthPermission.getReadPermission(SleepSessionRecord::class) in granted){
+             put("Sen",h.aggregate(AggregateRequest(setOf(SleepSessionRecord.SLEEP_DURATION_TOTAL),range,origins(sleep)))[SleepSessionRecord.SLEEP_DURATION_TOTAL]?.toMinutes())
+            }
+            val w=h.readDay(WeightRecord::class,range,scale,granted).minByOrNull{it.time}
+            val clock=w?.time?.atZone(zone)?.format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))
+            if(w!=null){
+             val t=w.time
+             val src=w.metadata.dataOrigin.packageName
+             val window=TimeRangeFilter.between(t.minusSeconds(30),t.plusSeconds(31))
+             fun delta(x:Instant)=kotlin.math.abs(java.time.Duration.between(t,x).toMillis())
+             put("S400 kg",w.weight.inKilograms)
+             put("S400 tłuszcz (%)",h.readDay(BodyFatRecord::class,window,src,granted).minByOrNull{delta(it.time)}?.percentage?.value)
+             put("Beztłuszczowa (kg)",h.readDay(LeanBodyMassRecord::class,window,src,granted).minByOrNull{delta(it.time)}?.mass?.inKilograms)
+             put("Woda (kg)",h.readDay(BodyWaterMassRecord::class,window,src,granted).minByOrNull{delta(it.time)}?.mass?.inKilograms)
+             val hr=h.readDay(HeartRateRecord::class,window,src,granted).flatMap{it.samples}.filter{delta(it.time)<=30000}.minByOrNull{delta(it.time)}
+             put("Tętno przy ważeniu",hr?.beatsPerMinute)
+            }
+            Day(d.toString(),m,clock)
            }
           }
           fun obj(vararg pairs:Pair<String,Any>)=JSONObject(mapOf(*pairs))
@@ -182,7 +236,7 @@ jobs:
              return JSONObject(c.inputStream.bufferedReader().use{it.readText()})
             }finally{c.disconnect()}
            }
-           val rows=days().filter{it.second.isNotEmpty()}
+           val rows=days().filter{it.values.isNotEmpty()}
            check(rows.isNotEmpty()){"Brak danych"}
            val sources=api("databases/"+db).getJSONArray("data_sources")
            check(sources.length()==1){"Użyj bazy z jednym źródłem"}
@@ -192,17 +246,28 @@ jobs:
             check(unseal(encrypted)==key){"Nie udało się potwierdzić szyfrowania."}
             check(p.edit().putString("sealed",encrypted).putString("db",db).remove("last").commit()){"Błąd zapisu ustawień"}
            }
-           for((date,values) in rows){
+           for((date,values,clock) in rows){
             val hits=api("data_sources/"+id+"/query","POST",obj("filter" to obj("property" to "Dzien","title" to obj("equals" to date)))).getJSONArray("results")
             check(hits.length()<2){"Duplikat daty "+date}
             val props=JSONObject()
             values.forEach{(k,v)->props.put(k,obj("number" to v))}
+            if(clock!=null){
+             props.put("Godzina S400",obj("rich_text" to listOf(obj("text" to obj("content" to clock)))))
+             val prev=hits.optJSONObject(0)?.optJSONObject("properties")
+             fun fillIfEmpty(field:String,source:String){
+              if(prev==null||prev.optJSONObject(field)?.isNull("number")==true)
+               values[source]?.let{props.put(field,obj("number" to it))}
+             }
+             fillIfEmpty("kg","S400 kg")
+             fillIfEmpty("Tkanka tłuszczowa (%)","S400 tłuszcz (%)")
+            }
             if(hits.length()==0){
              props.put("Dzien",org.json.JSONObject().put("title",org.json.JSONArray().put(obj("text" to obj("content" to date)))))
              api("pages","POST",obj("parent" to obj("type" to "data_source_id","data_source_id" to id),"properties" to props))
             }else api("pages/"+hits.getJSONObject(0).getString("id"),"PATCH",obj("properties" to props))
            }
-           "Zapisano dni: "+rows.size
+           p.edit().putString("ok",LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm"))).apply()
+           "Zapisano dni: "+rows.size+" • z wagą: "+rows.count{it.clock!=null}
            }
           }
           class Sync(c:Context,a:WorkerParameters):CoroutineWorker(c,a){
@@ -220,7 +285,9 @@ jobs:
             val box=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(48,140,48,140)}
             setContentView(ScrollView(this).apply{addView(box)})
             fun label(s:String,size:Float=16f)=TextView(this).apply{text=s;textSize=size;setPadding(0,20,0,20);box.addView(this)}
-            label("Health Bridge 2",30f)
+            label("Health Bridge 3",30f)
+            val p=prefs()
+            val lastOk=label("Ostatni udany zapis • "+p.getString("ok","jeszcze brak"))
             label(info)
             val out=label("B/T/W w gramach • sen w minutach")
             val ask=registerForActivityResult(PermissionController.createRequestPermissionResultContract()){out.text="Sprawdź podgląd lub status dostępu."}
@@ -236,12 +303,33 @@ jobs:
             }
             button("1. Wybierz dostęp"){ask.launch(permissions);"Wybierz kategorie"}
             button("2. Podgląd lokalny"){
-             days().joinToString("\n\n"){(d,m)->d+"\n"+if(m.isEmpty())"Brak danych" else m.entries.joinToString(" • ")}
+             days().joinToString("\n\n"){(d,m,time)->d+(time?.let{" • S400 "+it}?:" • brak S400")+"\n"+if(m.isEmpty())"Brak danych" else m.entries.joinToString(" • ")}
             }
-            val p=prefs()
+            label("Źródła pomiarów",21f)
+            label("Zmiana dotyczy ostatnich 7 dni. Po wyborze sprawdź podgląd. Do ważenia wybierz wyłącznie aplikację wagi.")
+            fun source(title:String,field:String,choices:List<Pair<String,String>>){
+             label(title)
+             val spinner=Spinner(this)
+             spinner.adapter=ArrayAdapter(this,android.R.layout.simple_spinner_dropdown_item,choices.map{it.first})
+             spinner.setSelection(choices.indexOfFirst{it.second==p.getString(field,choices[0].second)}.coerceAtLeast(0))
+             spinner.onItemSelectedListener=object:AdapterView.OnItemSelectedListener{
+              override fun onNothingSelected(parent:AdapterView<*>?){}
+              override fun onItemSelected(parent:AdapterView<*>?,view:android.view.View?,position:Int,id:Long){
+               p.edit().putString(field,choices[position].second).apply()
+              }
+             }
+             box.addView(spinner)
+            }
+            val autoSource="Health Connect" to ""
+            val samsung="Samsung Health" to "com.sec.android.app.shealth"
+            val mi="Mi Fitness" to "com.xiaomi.wearable"
+            source("Waga S400","scale",listOf("OpenWatch" to WATCH,"MiScale Sync" to "com.bongioCoder.miScaleSync"))
+            source("Jedzenie","food",listOf(autoSource,"Cronometer" to "com.cronometer.android.gold",samsung))
+            source("Kroki","steps",listOf(autoSource,mi,samsung))
+            source("Sen","sleep",listOf(autoSource,mi,samsung))
             val wm=WorkManager.getInstance(this)
             val status=label("",19f)
-            val db=EditText(this).apply{hint="ID bazy";setText(p.getString("db",""));box.addView(this)}
+            val db=EditText(this).apply{hint="ID bazy";setText(p.getString("db","444b53c8d02a8196860df035c8ba067c"));box.addView(this)}
             val token=EditText(this).apply{hint="Klucz integracji Notion";inputType=129;isSaveEnabled=false;importantForAutofill=2;box.addView(this)}
             val edit=Button(this).apply{isAllCaps=false;box.addView(this)}
             var editing=!p.contains("sealed")
@@ -273,6 +361,7 @@ jobs:
              try{
               val result=this@Main.send(candidate,id)
               editing=false
+              lastOk.text="Ostatni udany zapis • "+p.getString("ok","—")
               result
              }finally{
               if(previous!=p.getString("sealed",null))editing=false
@@ -296,15 +385,33 @@ jobs:
               check(p.edit().clear().commit()){"Błąd usuwania danych"}
               vault().deleteEntry(aliasName)
              }}
-             editing=true;db.text.clear();token.text.clear();display();"Odłączono"
+             editing=true;db.text.clear();token.text.clear();display();recreate();"Odłączono"
             }
            }
           }
           END_FILE
-      - run: gradle --no-daemon assembleRelease
+      - name: Build APK
+        env:
+          CERT: ${{ secrets.HB_SIGNING_P12 }}
+        run: |
+          set -eu
+          if [[ -n "$CERT" ]]; then
+            export HB_PASS="${CERT%%:*}"
+            echo "::add-mask::$HB_PASS"
+            printf '%s' "${CERT#*:}" | base64 -d > signing.p12
+            chmod 600 signing.p12
+            trap 'rm -f signing.p12' EXIT
+            HB_ALIAS=$(keytool -J-Duser.language=en -list -v -keystore signing.p12 -storetype PKCS12 -storepass:env HB_PASS | sed -n 's/^Alias name: //p')
+            test -n "$HB_ALIAS"
+            export HB_ALIAS
+          else
+            echo "::warning::Temporary signing key. Add HB_SIGNING_P12 for repeatable builds."
+          fi
+          unset CERT
+          gradle --no-daemon assembleRelease
       - uses: actions/upload-artifact@v4
         with:
-          name: HealthBridge2
+          name: HealthBridge3
           path: build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 7
